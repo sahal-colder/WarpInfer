@@ -1,0 +1,16 @@
+/build*/
+/models/*
+!/models/.gitkeep
+__pycache__/
+*.pyc
+
+/*.log
+/.env
+/.env.*
+*.nsys-rep
+*.sqlite
+*.ncu-rep
+*.ncu-repz
+/benchmarks/operators/runs/
+/benchmarks/operators/round2-results/
+/benchmarks/audit/new-run/

@@ -1,0 +1,9 @@
+case,exit_code,sanitizer_summary,wall_s
+decoder-memcheck,0,0 errors,6.377
+operators-memcheck,0,0 errors,3.269
+flash-moe-memcheck,0,0 errors,3.271
+large-envelope-memcheck,0,0 errors,16.100
+decoder-racecheck,0,"0 hazards displayed (0 errors, 0 warnings)",88.508
+operators-racecheck,0,"0 hazards displayed (0 errors, 0 warnings)",16.903
+flash-moe-racecheck,0,"0 hazards displayed (0 errors, 0 warnings)",74.730
+large-envelope-racecheck,0,"0 hazards displayed (0 errors, 0 warnings)",47.415

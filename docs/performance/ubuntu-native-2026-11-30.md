@@ -188,3 +188,5 @@ int main(int argc,char **argv) {
 - [validation CSV](ubuntu-native-2026-11-30-validation.csv)
 
 算子/Attention 的仓库入口只输出聚合分位数，未保留其每次 event 的原始数组；Decode 保留主矩阵和 3 个独立重复轮的分位数，预训练测量保留每轮原始时长与输出 ID 哈希。原始 token ID 和日志在本机保留。Sanitizer、NCU、NSys 各自独立于性能运行。未测路径：其他 GPU、真实大模型服务、多 GPU、线上并发、物理 RDMA、GPUDirect、原始 NVMe；本报告不对此作性能推断。
+
+追加平台实测：[单机多进程 CUDA IPC/Host staging 对照及硬件能力检测](ubuntu-native-2026-11-30-hardware-followup.md)。该补测不改变上述推理结果的适用范围。

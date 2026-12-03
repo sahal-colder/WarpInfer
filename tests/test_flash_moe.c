@@ -26,7 +26,7 @@ static void compare_chunks(const char *root, const char *name, mi_dtype dtype, i
     const int page = 5, pages = 9;
     const int chunks[] = {5, 19, 1, 9, 7, 1};
     char path[4096];
-    snprintf(path, sizeof(path), "%s/%s.bin", root, name);
+    snprintf(path, sizeof(path), "%s/%s", root, name);
     NvModel m;
     NvCache reference;
     NvCuda g, serial;
@@ -78,7 +78,7 @@ static void compare_chunks(const char *root, const char *name, mi_dtype dtype, i
         }
     }
     printf("PASS %s dtype=%d chunk/Graph logits and physical KV slots vs %s\n",
-        name, dtype, same_precision ? "same-dtype serial CUDA" : "CPU FP32");
+        name, dtype, same_precision ? "same-dtype serial CUDA" : "CPU");
     free(host); free(expected_page);
     nv_cuda_free(&g);
     if (same_precision) nv_cuda_free(&serial);
@@ -149,11 +149,14 @@ int main(int argc, char **argv) {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     check_routing();
     for (mi_dtype dtype = MI_F32; dtype <= MI_BF16; dtype++) {
-        compare_chunks(argv[1], "gqa", dtype, 0);
-        compare_chunks(argv[1], "moe", dtype, 0);
+        compare_chunks(argv[1], "gqa.bin", dtype, 0);
+        compare_chunks(argv[1], "moe.bin", dtype, 0);
+        compare_chunks(argv[1], "gqa.nvq", dtype, 0);
+        compare_chunks(argv[1], "moe.nvq", dtype, 0);
     }
-    compare_chunks(argv[1], "perf", MI_F32, 0);
-    compare_chunks(argv[1], "perf", MI_F16, 1);
+    compare_chunks(argv[1], "tail.nvq", MI_F32, 0);
+    compare_chunks(argv[1], "perf.bin", MI_F32, 0);
+    compare_chunks(argv[1], "perf.bin", MI_F16, 1);
     compare_scheduler(argv[1]);
     return 0;
 }

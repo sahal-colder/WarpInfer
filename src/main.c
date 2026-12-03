@@ -18,6 +18,7 @@
 static void usage(FILE *file) {
     fprintf(file,
         "Usage: nanovllm MODEL [options]\n"
+        "  MODEL         legacy FP32, NVM1, or NVQ1 INT8 checkpoint\n"
         "  -z PATH       tokenizer (default models/tokenizer.bin)\n"
         "  -i TEXT       prompt; repeat for continuous batching\n"
         "  -n N          max NEW tokens per request (default 64)\n"
@@ -36,7 +37,7 @@ static void usage(FILE *file) {
         "  --cuda        use the optional CUDA execution build\n"
         "  --cuda-graph  use CUDA Graph execution\n"
         "  --flash-prefill  use CUDA FlashAttention for multi-token prompt chunks\n"
-        "  --dtype D     CUDA storage dtype: f32/f16/bf16\n");
+        "  --dtype D     CUDA floating-point dtype: f32/f16/bf16\n");
 }
 
 /* 数量和种子选项只接受 int 范围内的正整数。

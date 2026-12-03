@@ -9,7 +9,8 @@
  * CPU scheduler owns block refs/prefixes; CUDA owns physical tensor storage.
  * Current-token pages must be exclusive, as guaranteed by nv_cache_publish. */
 typedef struct NvCudaLayer {
-    void *d_att_norm,*d_qkv,*d_o,*d_ffn_norm,*d_gate_up,*d_down;
+    void *d_att_norm,*d_ffn_norm;
+    NvMatrix d_qkv,d_o,d_gate_up,d_down;
     float *d_router;
 } NvCudaLayer;
 typedef struct NvCuda {
@@ -23,7 +24,8 @@ typedef struct NvCuda {
     NvAttention *h_attention;
     void **h_page_allocations;
     void ***h_page_tables; /* per-layer host arrays of independently allocated GPU pages */
-    void *d_embedding,*d_final_norm,*d_classifier;
+    NvMatrix d_embedding,d_classifier;
+    void *d_final_norm;
     void *d_x,*d_norm,*d_qkv,*d_q,*d_att,*d_proj,*d_gate_up,*d_ffn,*d_logits;
     float *d_work;
     float *d_route_weights;

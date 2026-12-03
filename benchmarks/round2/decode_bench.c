@@ -15,12 +15,15 @@ static void mat(float*out,const float*x,const float*w,int in,int rows,mi_dtype t
 static float *reference(NvModel*m,NvCache*c,const int*table,int token,int pos,mi_dtype t){
     NvConfig*p=&m->config;NvWeights*w=&m->weights;int d=p->dim,f=p->hidden_dim,hs=d/p->n_heads,kv=hs*p->n_kv_heads;
     size_t dd=(size_t)d*d,fd=(size_t)f*d,kd=(size_t)kv*d;
-    for(int i=0;i<d;i++)m->x[i]=nv_round(w->embedding[(size_t)token*d+i],t);
+    const float*embedding=w->embedding.data;
+    for(int i=0;i<d;i++)m->x[i]=nv_round(embedding[(size_t)token*d+i],t);
     double*scores=nv_alloc(pos+1,sizeof(double));
     for(int l=0;l<p->n_layers;l++){
         norm(m->xb,m->x,w->att_norm+(size_t)l*d,d,t);
         float*k=nv_cache_key(c,table[pos/c->block_size],l,pos%c->block_size),*v=nv_cache_value(c,table[pos/c->block_size],l,pos%c->block_size);
-        mat(m->q,m->xb,w->wq+l*dd,d,d,t);mat(k,m->xb,w->wk+l*kd,d,kv,t);mat(v,m->xb,w->wv+l*kd,d,kv,t);
+        mat(m->q,m->xb,(const float*)w->wq.data+l*dd,d,d,t);
+        mat(k,m->xb,(const float*)w->wk.data+l*kd,d,kv,t);
+        mat(v,m->xb,(const float*)w->wv.data+l*kd,d,kv,t);
         for(int i=0;i<d;i+=2){
             double angle=pos/pow(10000.,(double)(i%hs)/hs),cs=cos(angle),sn=sin(angle),x=m->q[i],y=m->q[i+1];
             m->q[i]=nv_round((float)(x*cs-y*sn),t);m->q[i+1]=nv_round((float)(x*sn+y*cs),t);
@@ -38,12 +41,14 @@ static float *reference(NvModel*m,NvCache*c,const int*table,int token,int pos,mi
                 m->xb[h*hs+j]=nv_round((float)result,t);
             }
         }
-        mat(m->xb2,m->xb,w->wo+l*dd,d,d,t);for(int i=0;i<d;i++)m->x[i]=nv_round(m->x[i]+m->xb2[i],t);
-        norm(m->xb,m->x,w->ffn_norm+(size_t)l*d,d,t);mat(m->hb,m->xb,w->w1+l*fd,d,f,t);mat(m->hb2,m->xb,w->w3+l*fd,d,f,t);
+        mat(m->xb2,m->xb,(const float*)w->wo.data+l*dd,d,d,t);for(int i=0;i<d;i++)m->x[i]=nv_round(m->x[i]+m->xb2[i],t);
+        norm(m->xb,m->x,w->ffn_norm+(size_t)l*d,d,t);
+        mat(m->hb,m->xb,(const float*)w->w1.data+l*fd,d,f,t);
+        mat(m->hb2,m->xb,(const float*)w->w3.data+l*fd,d,f,t);
         for(int j=0;j<f;j++){double x=m->hb[j];m->hb[j]=nv_round((float)(x/(1.+exp(-x))*m->hb2[j]),t);}
-        mat(m->xb,m->hb,w->w2+l*fd,f,d,t);for(int j=0;j<d;j++)m->x[j]=nv_round(m->x[j]+m->xb[j],t);
+        mat(m->xb,m->hb,(const float*)w->w2.data+l*fd,f,d,t);for(int j=0;j<d;j++)m->x[j]=nv_round(m->x[j]+m->xb[j],t);
     }
-    norm(m->x,m->x,w->final_norm,d,t);mat(m->logits,m->x,w->classifier,d,p->vocab_size,t);free(scores);return m->logits;
+    norm(m->x,m->x,w->final_norm,d,t);mat(m->logits,m->x,w->classifier.data,d,p->vocab_size,t);free(scores);return m->logits;
 }
 static void tolerances(mi_dtype t,double*abs,double*rel){*abs=t==MI_F32?1.e-4:t==MI_F16?3.e-3:2.e-2;*rel=t==MI_F32?3.e-4:t==MI_F16?8.e-3:5.e-2;}
 static void check_kv(NvCuda*g,NvCache*c,Error*err){

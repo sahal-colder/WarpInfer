@@ -10,7 +10,7 @@ KV-Fabric 负责外部存储与数据传输；本仓库负责 GPU 常驻 KV 和�
 
 ```text
 src/main.c / engine.c      C11 CLI、调度、前缀复用、抢占重算、CPU/CUDA 显式分支
-src/model.c               稠密和 MoE CPU 前向、legacy FP32 与 NVM1 checkpoint mmap
+src/model.c               稠密和 MoE CPU 前向、legacy FP32、NVM1 与 NVQ1 checkpoint mmap
 src/cache.c               原有块 ID、引用计数、空闲页 LRU 和前缀哈希链
 src/cuda_runtime.c        C11 GPU 权重和缓冲区、Flash Prefill、Paged Decode、Graph
 src/operators/            CUDA GEMV、RMSNorm、Flash Prefill、Paged Attention、RoPE 与 MoE
@@ -52,7 +52,32 @@ CPU 采样需要 logits 回读，发生在 Graph 外。改变 batch/模型形状
 | RMSNorm | 256 threads/row，输入驻留寄存器，warp/shared 归约和向量读写 | hidden 1..16384；处理非对齐、奇数尾部及平方和溢出 |
 | Paged Attention | warp/head/split，64-token 分段 Online Softmax；256-thread 合并 CTA 共享权重 | MHA/GQA/MQA、非连续页、partial tail；D≤256、容量≤65536 |
 
-FP32、FP16、BF16 前向的归约使用 FP32 累加。权重以 FP32 mmap，CUDA 可转为 FP16 或 BF16。
+FP32、FP16、BF16 前向的归约使用 FP32 累加。CUDA 加载浮点 checkpoint 时可将 FP32 权重转为 FP16 或 BF16。
+
+## INT8 权重量化
+
+`tools/quantize.py` 使用 Python 标准库，将 legacy FP32 或 NVM1 转为 NVQ1，适用于稠密模型和 Top-2 MoE。
+Embedding、输出分类器和各投影矩阵按输出行做对称量化。每行保存一个 FP32 scale
+`s = max(abs(w)) / 127` 和一组取值在 `[-127, 127]` 的 INT8 权重 `q = round(w / s)`。
+全零行使用零 scale。Checkpoint 中的 RMSNorm 和 MoE 路由权重保留 FP32。
+
+```sh
+python3 tools/download.py --model 15m
+python3 tools/quantize.py models/stories15M.bin models/stories15M-int8.nvq
+
+build/nanovllm models/stories15M-int8.nvq -i "Once upon a time" -n 32 -t 0
+build-cuda/nanovllm_cuda models/stories15M-int8.nvq \
+  -i "Once upon a time" -n 32 -t 0 --flash-prefill --cuda-graph --batch 1 --dtype f16
+```
+
+模型加载器按文件头自动识别 INT8。CPU 直接读取 mmap 中的 INT8 矩阵，CUDA 将 INT8 矩阵和 scale 上传到显存。
+投影算子用浮点激活与 INT8 权重做点积，以 FP32 累加并乘行 scale。CUDA 的 `--dtype` 选择激活和 KV 缓存等
+浮点张量精度。INT8 的 FlashAttention Prefill 投影使用批量 INT8 GEMV，浮点 checkpoint 的稠密投影使用 cuBLAS GEMM。
+在现有 `stories15M` checkpoint 上，文件大小由 60,816,028 字节降至 15,402,412 字节。
+
+NVQ1 文件头由 `NVQ1` 标识和 NVM1 的配置字段组成，稠密模型的专家数为 0。
+张量顺序沿用 NVM1，稠密模型省略路由矩阵。每个量化矩阵顺序存放行优先 INT8 数据、补齐到 4 字节边界的填充、
+随后是连续的 FP32 行 scale。共享分类器复用 embedding。NVQ1 不保存 legacy RoPE 表。
 
 ## FlashAttention Prefill 与 Top-2 MoE
 

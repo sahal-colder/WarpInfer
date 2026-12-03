@@ -10,15 +10,43 @@
 #define TRY(x) do{cudaError_t e=(x);if(e!=cudaSuccess)return e;}while(0)
 #define BLAS(x) do{cublasStatus_t status=(x);if(status!=CUBLAS_STATUS_SUCCESS)nv_fatal(cublasGetStatusString(status));}while(0)
 static void *device(size_t n){void*p;CU(cudaMalloc(&p,n));return p;}
-static void *tensor(mi_dtype d,const float*x,size_t n){
-    size_t bytes=n*nv_bytes(d);void*p=device(bytes);
+static void upload_tensor(void *p, mi_dtype d, const float *x, size_t n) {
+    size_t bytes=n*nv_bytes(d);
     if(d==MI_F32)CU(cudaMemcpy(p,x,bytes,cudaMemcpyHostToDevice));
     else{void*h=nv_alloc(bytes,1);for(size_t i=0;i<n;i++)nv_pack(h,i,d,x[i]);CU(cudaMemcpy(p,h,bytes,cudaMemcpyHostToDevice));free(h);}
+}
+static void *tensor(mi_dtype d,const float*x,size_t n){
+    void *p=device(n*nv_bytes(d));
+    upload_tensor(p,d,x,n);
     return p;
 }
-static void *join(mi_dtype d,const float*a,size_t na,const float*b,size_t nb,const float*c,size_t nc){
-    float*h=nv_alloc(na+nb+nc,sizeof(float));memcpy(h,a,na*4);memcpy(h+na,b,nb*4);if(nc)memcpy(h+na+nb,c,nc*4);
-    void*p=tensor(d,h,na+nb+nc);free(h);return p;
+
+static NvMatrix allocate_matrix(mi_dtype dtype, int int8, size_t rows, int cols) {
+    return (NvMatrix){device(rows*cols*(int8?1:nv_bytes(dtype))),
+        int8?device(rows*sizeof(float)):NULL};
+}
+
+static void upload_rows(NvMatrix dst, size_t to, NvMatrix src, size_t from,
+    size_t rows, int cols, mi_dtype dtype) {
+    if (src.scales) {
+        CU(cudaMemcpy((int8_t *)dst.data+to*cols,(const int8_t *)src.data+from*cols,
+            rows*cols,cudaMemcpyHostToDevice));
+        CU(cudaMemcpy((float *)dst.scales+to,src.scales+from,rows*sizeof(float),cudaMemcpyHostToDevice));
+        return;
+    }
+    upload_tensor((char *)dst.data+to*cols*nv_bytes(dtype),dtype,
+        (const float *)src.data+from*cols,rows*cols);
+}
+
+static NvMatrix upload_matrix(mi_dtype dtype, NvMatrix src, size_t from, size_t rows, int cols) {
+    NvMatrix dst=allocate_matrix(dtype,src.scales!=NULL,rows,cols);
+    upload_rows(dst,0,src,from,rows,cols,dtype);
+    return dst;
+}
+
+static void free_matrix(NvMatrix w) {
+    CU(cudaFree((void *)w.data));
+    CU(cudaFree((void *)w.scales));
 }
 
 static void allocate_step_buffers(NvCuda *g,int rows) {
@@ -51,7 +79,9 @@ void nv_cuda_init(NvCuda*g,const NvModel*m,int pages,int t,int batch,mi_dtype dt
     int d=m->config.dim,f=m->config.hidden_dim,layers=m->config.n_layers,heads=m->config.n_heads;
     if(dtype<MI_F32||dtype>MI_BF16||batch<1||batch>4096||pages<1||t<1||t>1024||d>16384||f>INT_MAX/2||d/heads>256||m->config.seq_len>65536)nv_fatal("unsupported CUDA model shape");
     g->max_blocks=(m->config.seq_len-1)/t+1;
-    int kv=(d/heads)*m->config.n_kv_heads;size_t bytes=nv_bytes(dtype),dd=(size_t)d*d,fd=(size_t)f*d,kd=(size_t)kv*d;
+    int kv=(d/heads)*m->config.n_kv_heads;size_t bytes=nv_bytes(dtype);
+    const NvWeights *w=&m->weights;
+    int int8=w->embedding.scales!=NULL, experts=g->experts?g->experts:1;
     CU(cudaStreamCreateWithFlags(&g->stream,cudaStreamNonBlocking));CU(cudaEventCreateWithFlags(&g->upload_ready,cudaEventDisableTiming));
     g->h_layers=nv_alloc(layers,sizeof(*g->h_layers));g->h_attention=nv_alloc(layers,sizeof(*g->h_attention));
     g->h_page_allocations=nv_alloc(pages,sizeof(void*));g->h_page_tables=nv_alloc(layers,sizeof(void**));
@@ -62,32 +92,30 @@ void nv_cuda_init(NvCuda*g,const NvModel*m,int pages,int t,int batch,mi_dtype dt
     CU(cudaMallocHost((void**)&g->h_table,(size_t)batch*g->max_blocks*4));CU(cudaMallocHost((void**)&g->h_error,4));
     CU(cudaMallocHost(&g->h_output,(size_t)batch*m->config.vocab_size*bytes));g->h_logits=nv_alloc((size_t)batch*m->config.vocab_size,4);
     for(int l=0;l<layers;l++){
-        const NvWeights*w=&m->weights;NvCudaLayer*lw=&g->h_layers[l];
+        NvCudaLayer*lw=&g->h_layers[l];
         lw->d_att_norm=tensor(dtype,w->att_norm+(size_t)l*d,d);lw->d_ffn_norm=tensor(dtype,w->ffn_norm+(size_t)l*d,d);
-        lw->d_qkv=join(dtype,w->wq+l*dd,dd,w->wk+l*kd,kd,w->wv+l*kd,kd);
-        lw->d_o=tensor(dtype,w->wo+l*dd,dd);
-        if(g->experts) {
-            size_t layer=(size_t)l*g->experts;
-            float *gate_up=nv_alloc((size_t)g->experts*2*fd,sizeof(float));
-            for(int e=0;e<g->experts;e++) {
-                memcpy(gate_up+2*e*fd,w->w1+(layer+e)*fd,fd*sizeof(float));
-                memcpy(gate_up+(2*e+1)*fd,w->w3+(layer+e)*fd,fd*sizeof(float));
-            }
-            lw->d_gate_up=tensor(dtype,gate_up,(size_t)g->experts*2*fd);
-            free(gate_up);
-            lw->d_down=tensor(dtype,w->w2+layer*fd,(size_t)g->experts*fd);
-            lw->d_router=tensor(MI_F32,w->router+layer*d,(size_t)g->experts*d);
-        } else {
-            lw->d_gate_up=join(dtype,w->w1+l*fd,fd,w->w3+l*fd,fd,NULL,0);
-            lw->d_down=tensor(dtype,w->w2+l*fd,fd);
+        lw->d_qkv=allocate_matrix(dtype,int8,d+2*kv,d);
+        upload_rows(lw->d_qkv,0,w->wq,(size_t)l*d,d,d,dtype);
+        upload_rows(lw->d_qkv,d,w->wk,(size_t)l*kv,kv,d,dtype);
+        upload_rows(lw->d_qkv,d+kv,w->wv,(size_t)l*kv,kv,d,dtype);
+        lw->d_o=upload_matrix(dtype,w->wo,(size_t)l*d,d,d);
+        size_t layer=(size_t)l*experts;
+        lw->d_gate_up=allocate_matrix(dtype,int8,(size_t)experts*2*f,d);
+        for(int e=0;e<experts;e++) {
+            upload_rows(lw->d_gate_up,(size_t)(2*e)*f,w->w1,(layer+e)*f,f,d,dtype);
+            upload_rows(lw->d_gate_up,(size_t)(2*e+1)*f,w->w3,(layer+e)*f,f,d,dtype);
         }
+        lw->d_down=upload_matrix(dtype,w->w2,layer*d,(size_t)experts*d,f);
+        if(g->experts)lw->d_router=tensor(MI_F32,w->router+layer*d,(size_t)experts*d);
         g->h_page_tables[l]=nv_alloc(pages,sizeof(void*));
         for(int p=0;p<pages;p++)g->h_page_tables[l][p]=(char*)g->h_page_allocations[p]+l*layer_page;
         void **dp=device((size_t)pages*sizeof(void*));CU(cudaMemcpyAsync(dp,g->h_page_tables[l],(size_t)pages*sizeof(void*),cudaMemcpyHostToDevice,g->stream));
         g->h_attention[l]=(NvAttention){batch,heads,m->config.n_kv_heads,d/heads,t,g->max_blocks,pages,(void*const*)dp,g->d_table,g->d_lengths,g->d_error};
     }
-    g->d_embedding=tensor(dtype,m->weights.embedding,(size_t)m->config.vocab_size*d);
-    g->d_classifier=tensor(dtype,m->weights.classifier,(size_t)m->config.vocab_size*d);g->d_final_norm=tensor(dtype,m->weights.final_norm,d);
+    g->d_embedding=upload_matrix(dtype,w->embedding,0,m->config.vocab_size,d);
+    g->d_classifier=w->classifier.data==w->embedding.data?g->d_embedding
+        :upload_matrix(dtype,w->classifier,0,m->config.vocab_size,d);
+    g->d_final_norm=tensor(dtype,w->final_norm,d);
     allocate_step_buffers(g,batch);
     g->d_logits=device((size_t)batch*m->config.vocab_size*bytes);
     g->work_bytes=nv_attention_workspace_bytes(&g->h_attention[0]);g->d_work=device(g->work_bytes);
@@ -99,9 +127,11 @@ void nv_cuda_enable_flash_prefill(NvCuda *g) {
     g->prefill_rows=g->config.seq_len<128?g->config.seq_len:128;
     free_step_buffers(g);
     allocate_step_buffers(g,g->prefill_rows);
-    BLAS(cublasCreate(&g->blas));
-    BLAS(cublasSetStream(g->blas,g->stream));
-    BLAS(cublasSetMathMode(g->blas,CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION));
+    if(!g->d_embedding.scales) {
+        BLAS(cublasCreate(&g->blas));
+        BLAS(cublasSetStream(g->blas,g->stream));
+        BLAS(cublasSetMathMode(g->blas,CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION));
+    }
 }
 cudaError_t nv_cuda_upload(NvCuda*g,const int32_t*tokens,const int32_t*lengths,const int32_t*table){
     if(!g||!tokens||!lengths||!table)return cudaErrorInvalidValue;
@@ -120,16 +150,24 @@ cudaError_t nv_cuda_upload(NvCuda*g,const int32_t*tokens,const int32_t*lengths,c
     TRY(cudaMemcpyAsync(g->d_table,g->h_table,(size_t)g->batch*g->max_blocks*4,cudaMemcpyHostToDevice,g->stream));
     return cudaEventRecord(g->upload_ready,g->stream);
 }
-static cudaError_t project(NvCuda *g,const void *w,const void *x,void *y,int m,int k,int rows,int prefill) {
-    if(!prefill) return mi_sgemv_optimized(g->dtype,w,x,y,m,k,rows,k,k,m,g->stream);
+static cudaError_t project(NvCuda *g,NvMatrix w,const void *x,void *y,int m,int k,int rows,int prefill) {
+    if(w.scales) return nv_int8_gemv(g->dtype,w.data,w.scales,x,y,m,k,rows,NULL,0,g->stream);
+    if(!prefill) return mi_sgemv_optimized(g->dtype,w.data,x,y,m,k,rows,k,k,m,g->stream);
     cudaDataType_t type=g->dtype==MI_F32?CUDA_R_32F:g->dtype==MI_F16?CUDA_R_16F:CUDA_R_16BF;
     float alpha=1.f,beta=0.f;
     /* The row-major output is the column-major product W × X by transposing the weight view. */
-    cublasStatus_t status=cublasGemmEx(g->blas,CUBLAS_OP_T,CUBLAS_OP_N,m,rows,k,&alpha,w,type,k,
+    cublasStatus_t status=cublasGemmEx(g->blas,CUBLAS_OP_T,CUBLAS_OP_N,m,rows,k,&alpha,w.data,type,k,
         x,type,k,&beta,y,type,m,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT);
     if(status==CUBLAS_STATUS_SUCCESS) return cudaSuccess;
     fprintf(stderr,"CUDA prefill projection: %s\n",cublasGetStatusString(status));
     return cudaErrorUnknown;
+}
+
+static cudaError_t expert_project(NvCuda *g,NvMatrix w,const void *x,void *y,int m,int k,
+    int routes,int shared_input) {
+    if(w.scales) return nv_int8_gemv(g->dtype,w.data,w.scales,x,y,m,k,routes,
+        g->d_expert_ids,shared_input,g->stream);
+    return nv_expert_gemv(g->dtype,w.data,x,y,m,k,routes,g->d_expert_ids,shared_input,g->stream);
 }
 
 static cudaError_t forward_rows(NvCuda *g,int b,int start) {
@@ -137,7 +175,12 @@ static cudaError_t forward_rows(NvCuda *g,int b,int start) {
     int prefill=start>=0;
     mi_dtype t=g->dtype;cudaStream_t s=g->stream;
     TRY(cudaMemsetAsync(g->d_error,0,4,s));
-    TRY(nv_embedding(t,g->d_embedding,g->d_tokens,g->d_x,b,d,g->config.vocab_size,g->d_error,s));
+    NvMatrix embedding=g->d_embedding;
+    if(embedding.scales) {
+        TRY(nv_embedding_int8(t,embedding.data,embedding.scales,g->d_tokens,g->d_x,b,d,g->config.vocab_size,g->d_error,s));
+    } else {
+        TRY(nv_embedding(t,embedding.data,g->d_tokens,g->d_x,b,d,g->config.vocab_size,g->d_error,s));
+    }
     for(int l=0;l<g->config.n_layers;l++){
         NvCudaLayer*w=&g->h_layers[l];NvAttention a=g->h_attention[l];
         TRY(mi_rmsnorm_optimized(t,g->d_x,w->d_att_norm,g->d_norm,b,d,d,d,g->rms_epsilon,s));
@@ -154,9 +197,9 @@ static cudaError_t forward_rows(NvCuda *g,int b,int start) {
         TRY(mi_rmsnorm_optimized(t,g->d_x,w->d_ffn_norm,g->d_norm,b,d,d,d,g->rms_epsilon,s));
         if(g->experts) {
             TRY(nv_moe_route(t,w->d_router,g->d_norm,b,d,g->experts,g->d_expert_ids,g->d_route_weights,s));
-            TRY(nv_expert_gemv(t,w->d_gate_up,g->d_norm,g->d_gate_up,2*f,d,2*b,g->d_expert_ids,1,s));
+            TRY(expert_project(g,w->d_gate_up,g->d_norm,g->d_gate_up,2*f,d,2*b,1));
             TRY(nv_swiglu(t,g->d_gate_up,g->d_ffn,2*b,f,s));
-            TRY(nv_expert_gemv(t,w->d_down,g->d_ffn,g->d_proj,d,f,2*b,g->d_expert_ids,0,s));
+            TRY(expert_project(g,w->d_down,g->d_ffn,g->d_proj,d,f,2*b,0));
             TRY(nv_moe_add(t,g->d_x,g->d_proj,g->d_route_weights,b,d,s));
         } else {
             TRY(project(g,w->d_gate_up,g->d_norm,g->d_gate_up,2*f,d,b,prefill));
@@ -218,14 +261,17 @@ void nv_cuda_free(NvCuda*g){
     if(g->replay)CU(cudaGraphExecDestroy(g->replay));if(g->graph)CU(cudaGraphDestroy(g->graph));
     if(g->blas)BLAS(cublasDestroy(g->blas));
     for(int l=0;l<g->config.n_layers;l++){
-        NvCudaLayer*w=&g->h_layers[l];CU(cudaFree(w->d_att_norm));CU(cudaFree(w->d_qkv));CU(cudaFree(w->d_o));CU(cudaFree(w->d_ffn_norm));CU(cudaFree(w->d_gate_up));CU(cudaFree(w->d_down));
+        NvCudaLayer*w=&g->h_layers[l];CU(cudaFree(w->d_att_norm));CU(cudaFree(w->d_ffn_norm));
+        free_matrix(w->d_qkv);free_matrix(w->d_o);free_matrix(w->d_gate_up);free_matrix(w->d_down);
         CU(cudaFree(w->d_router));
         CU(cudaFree((void*)g->h_attention[l].d_pages));free(g->h_page_tables[l]);
     }
     for(int p=0;p<g->num_pages;p++)CU(cudaFree(g->h_page_allocations[p]));
     free(g->h_page_allocations);free(g->h_page_tables);free(g->h_layers);free(g->h_attention);
     free_step_buffers(g);
-    void*all[]={g->d_embedding,g->d_final_norm,g->d_classifier,g->d_logits,g->d_work,g->d_lengths,g->d_table,g->d_error};
+    if(g->d_classifier.data!=g->d_embedding.data)free_matrix(g->d_classifier);
+    free_matrix(g->d_embedding);
+    void*all[]={g->d_final_norm,g->d_logits,g->d_work,g->d_lengths,g->d_table,g->d_error};
     for(size_t i=0;i<sizeof(all)/sizeof(*all);i++)CU(cudaFree(all[i]));
     CU(cudaFreeHost(g->h_lengths));CU(cudaFreeHost(g->h_table));CU(cudaFreeHost(g->h_error));CU(cudaFreeHost(g->h_output));free(g->h_logits);
     CU(cudaEventDestroy(g->upload_ready));CU(cudaStreamDestroy(g->stream));*g=(NvCuda){0};

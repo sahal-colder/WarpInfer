@@ -21,12 +21,28 @@ void *nv_alloc(size_t count, size_t size) {
     return p;
 }
 
-static float *tensor(NvModel *m, size_t *offset, size_t a, size_t b, size_t c) {
+static const float *tensor(NvModel *m, size_t *offset, size_t a, size_t b, size_t c) {
     size_t available = (m->mapping_size - *offset) / sizeof(float);
     if (a > available / b / c) nv_fatal("truncated checkpoint or invalid dimensions");
-    float *p = (float *)((char *)m->mapping + *offset);
+    const float *p = (const float *)((const char *)m->mapping + *offset);
     *offset += a * b * c * sizeof(float);
     return p;
+}
+
+static NvMatrix matrix(NvModel *m, size_t *offset, size_t count, size_t rows, size_t cols, int int8) {
+    if (!int8) return (NvMatrix){tensor(m, offset, count, rows, cols), NULL};
+    size_t available = m->mapping_size - *offset;
+    if (count > available / cols / rows) nv_fatal("truncated INT8 matrix");
+    rows *= count;
+    size_t bytes = rows * cols;
+    size_t padding = (4 - bytes % 4) % 4;
+    if (padding > available - bytes) nv_fatal("truncated INT8 matrix padding");
+    const void *data = (const char *)m->mapping + *offset;
+    *offset += bytes + padding;
+    const float *scales = tensor(m, offset, rows, 1, 1);
+    for (size_t i = 0; i < rows; i++)
+        if (!isfinite(scales[i]) || scales[i] < 0) nv_fatal("invalid INT8 row scale");
+    return (NvMatrix){data, scales};
 }
 
 void nv_model_load(NvModel *m, const char *path) {
@@ -48,19 +64,22 @@ void nv_model_load(NvModel *m, const char *path) {
     if (m->mapping == MAP_FAILED) nv_fatal("cannot map checkpoint");
 
     const unsigned char *header = m->mapping;
-    int moe = memcmp(header, "NVM1", 4) == 0;
-    size_t offset = moe ? 44 : 28;
+    int nvm1 = memcmp(header, "NVM1", 4) == 0;
+    int int8 = memcmp(header, "NVQ1", 4) == 0;
+    int tagged = nvm1 || int8;
+    size_t offset = tagged ? 44 : 28;
     if (m->mapping_size < offset) nv_fatal("truncated model header");
-    memcpy(&m->config, header + (moe ? 4 : 0), 28);
+    memcpy(&m->config, header + (tagged ? 4 : 0), 28);
     m->rms_epsilon = 1e-5f;
     m->rope_theta = 10000.f;
-    if (moe) {
+    if (tagged) {
         memcpy(&m->experts, header + 32, 4);
         memcpy(&m->rms_epsilon, header + 36, 4);
         memcpy(&m->rope_theta, header + 40, 4);
-        if (m->experts < 2 || m->experts > NV_MAX_EXPERTS) nv_fatal("invalid MoE expert count");
+        if ((nvm1 || m->experts != 0) && (m->experts < 2 || m->experts > NV_MAX_EXPERTS))
+            nv_fatal("invalid MoE expert count");
         if (!isfinite(m->rms_epsilon) || m->rms_epsilon <= 0 || !isfinite(m->rope_theta) || m->rope_theta <= 0)
-            nv_fatal("invalid NVM1 RMSNorm or RoPE configuration");
+            nv_fatal("invalid RMSNorm or RoPE configuration");
     }
     NvConfig *p = &m->config;
 
@@ -68,7 +87,7 @@ void nv_model_load(NvModel *m, const char *path) {
         p->n_kv_heads <= 0 || p->seq_len <= 0 || p->vocab_size == INT_MIN ||
         abs(p->vocab_size) < 259 || p->dim % p->n_heads ||
         (p->dim / p->n_heads) % 2 || p->n_heads % p->n_kv_heads)
-        nv_fatal("invalid model config (expected legacy FP32 or NVM1)");
+        nv_fatal("invalid model config (expected legacy FP32, NVM1 or NVQ1)");
 
     int shared = p->vocab_size > 0;
     p->vocab_size = abs(p->vocab_size);
@@ -77,26 +96,27 @@ void nv_model_load(NvModel *m, const char *path) {
     size_t kv = (d / (size_t)p->n_heads) * (size_t)p->n_kv_heads;
     NvWeights *w = &m->weights;
 
-    w->embedding = tensor(m, &offset, (size_t)p->vocab_size, d, 1);
+    w->embedding = matrix(m, &offset, 1, (size_t)p->vocab_size, d, int8);
     w->att_norm = tensor(m, &offset, l, d, 1);
-    w->wq = tensor(m, &offset, l, d, d);
-    w->wk = tensor(m, &offset, l, kv, d);
-    w->wv = tensor(m, &offset, l, kv, d);
-    w->wo = tensor(m, &offset, l, d, d);
+    w->wq = matrix(m, &offset, l, d, d, int8);
+    w->wk = matrix(m, &offset, l, kv, d, int8);
+    w->wv = matrix(m, &offset, l, kv, d, int8);
+    w->wo = matrix(m, &offset, l, d, d, int8);
     w->ffn_norm = tensor(m, &offset, l, d, 1);
     size_t expert_layers = l;
-    if (moe) {
+    if (m->experts) {
         w->router = tensor(m, &offset, l, (size_t)m->experts, d);
         expert_layers = l * (size_t)m->experts;
     }
-    w->w1 = tensor(m, &offset, expert_layers, h, d);
-    w->w2 = tensor(m, &offset, expert_layers, d, h);
-    w->w3 = tensor(m, &offset, expert_layers, h, d);
+    w->w1 = matrix(m, &offset, expert_layers, h, d, int8);
+    w->w2 = matrix(m, &offset, expert_layers, d, h, int8);
+    w->w3 = matrix(m, &offset, expert_layers, h, d, int8);
     w->final_norm = tensor(m, &offset, d, 1, 1);
 
-    if (!moe) (void)tensor(m, &offset, (size_t)p->seq_len, d / (size_t)p->n_heads, 1);
+    if (!tagged) (void)tensor(m, &offset, (size_t)p->seq_len, d / (size_t)p->n_heads, 1);
 
-    w->classifier = shared ? w->embedding : tensor(m, &offset, (size_t)p->vocab_size, d, 1);
+    w->classifier = shared ? w->embedding : matrix(m, &offset, 1, (size_t)p->vocab_size, d, int8);
+    if (int8 && offset != m->mapping_size) nv_fatal("unexpected trailing bytes in INT8 checkpoint");
 
     m->x = nv_alloc(d, sizeof(float));
     m->xb = nv_alloc(d, sizeof(float));
@@ -142,13 +162,30 @@ static void matmul(float *out, const float *x, const float *w, int in, int rows)
     }
 }
 
+static void project(float *out, const float *x, NvMatrix w, size_t row, int in, int rows) {
+    if (!w.scales) {
+        matmul(out, x, (const float *)w.data + row * in, in, rows);
+        return;
+    }
+    const int8_t *data = (const int8_t *)w.data + row * in;
+    const float *scales = w.scales + row;
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+    for (int i = 0; i < rows; i++) {
+        float sum = 0;
+        const int8_t *weights = data + (size_t)i * in;
+        for (int j = 0; j < in; j++) sum += weights[j] * x[j];
+        out[i] = sum * scales[i];
+    }
+}
+
 static void swiglu(NvModel *m, size_t expert, float *out) {
     int d = m->config.dim, h = m->config.hidden_dim;
-    size_t offset = expert * h * d;
-    matmul(m->hb, m->xb, m->weights.w1 + offset, d, h);
-    matmul(m->hb2, m->xb, m->weights.w3 + offset, d, h);
+    project(m->hb, m->xb, m->weights.w1, expert * h, d, h);
+    project(m->hb2, m->xb, m->weights.w3, expert * h, d, h);
     for (int i = 0; i < h; i++) m->hb[i] = (m->hb[i] * (1.0f / (1.0f + expf(-m->hb[i])))) * m->hb2[i];
-    matmul(out, m->hb, m->weights.w2 + offset, h, d);
+    project(out, m->hb, m->weights.w2, expert * d, h, d);
 }
 
 float *nv_forward(NvModel *m, NvCache *cache, const int *table, int token, int pos) {
@@ -157,9 +194,12 @@ float *nv_forward(NvModel *m, NvCache *cache, const int *table, int token, int p
     int d = p->dim, hs = d / p->n_heads;
     int kv = hs * p->n_kv_heads, group = p->n_heads / p->n_kv_heads;
 
-    size_t dd = (size_t)d * (size_t)d, kd = (size_t)kv * (size_t)d;
-
-    memcpy(m->x, w->embedding + (size_t)token * (size_t)d, (size_t)d * sizeof(float));
+    if (w->embedding.scales) {
+        const int8_t *row = (const int8_t *)w->embedding.data + (size_t)token * d;
+        for (int i = 0; i < d; i++) m->x[i] = row[i] * w->embedding.scales[token];
+    } else {
+        memcpy(m->x, (const float *)w->embedding.data + (size_t)token * d, (size_t)d * sizeof(float));
+    }
     for (int layer = 0; layer < p->n_layers; layer++) {
         size_t l = (size_t)layer;
 
@@ -167,9 +207,9 @@ float *nv_forward(NvModel *m, NvCache *cache, const int *table, int token, int p
 
         float *k = nv_cache_key(cache, table[pos / cache->block_size], layer, pos % cache->block_size);
         float *v = nv_cache_value(cache, table[pos / cache->block_size], layer, pos % cache->block_size);
-        matmul(m->q, m->xb, w->wq + l * dd, d, d);
-        matmul(k, m->xb, w->wk + l * kd, d, kv);
-        matmul(v, m->xb, w->wv + l * kd, d, kv);
+        project(m->q, m->xb, w->wq, l * d, d, d);
+        project(k, m->xb, w->wk, l * kv, d, kv);
+        project(v, m->xb, w->wv, l * kv, d, kv);
 
         for (int i = 0; i < d; i += 2) {
             float angle = (float)pos / powf(m->rope_theta, (float)(i % hs) / (float)hs);
@@ -211,7 +251,7 @@ float *nv_forward(NvModel *m, NvCache *cache, const int *table, int token, int p
             }
         }
 
-        matmul(m->xb2, m->xb, w->wo + l * dd, d, d);
+        project(m->xb2, m->xb, w->wo, l * d, d, d);
         for (int i = 0; i < d; i++) m->x[i] += m->xb2[i];
 
         rmsnorm(m->xb, m->x, w->ffn_norm + l * (size_t)d, d, m->rms_epsilon);
@@ -232,7 +272,7 @@ float *nv_forward(NvModel *m, NvCache *cache, const int *table, int token, int p
 
     rmsnorm(m->x, m->x, w->final_norm, d, m->rms_epsilon);
 
-    matmul(m->logits, m->x, w->classifier, d, p->vocab_size);
+    project(m->logits, m->x, w->classifier, 0, d, p->vocab_size);
 
     return m->logits;
 }

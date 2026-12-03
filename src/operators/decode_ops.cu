@@ -38,11 +38,13 @@ template<typename T> __global__ void nv_swiglu_kernel(const T*gu,T*out,int batch
     int b=i/n,j=i%n;float g=mi_read(gu[(size_t)b*2*n+j]),u=mi_read(gu[(size_t)b*2*n+n+j]);
     out[i]=mi_cast<T>((g/(1.f+expf(-g)))*u);
 }
-template<typename T> __global__ void nv_embedding_kernel(const T*w,const int32_t*tokens,T*out,int batch,int d,int vocab,int32_t*err){
+template<typename T> __global__ void nv_embedding_kernel(const void*w,const float*scales,
+    const int32_t*tokens,T*out,int batch,int d,int vocab,int32_t*err){
     size_t i=(size_t)blockIdx.x*blockDim.x+threadIdx.x;if(i>=(size_t)batch*d)return;
     int b=i/d,j=i%d,token=tokens[b];
     if(token<0||token>=vocab){atomicOr(err,4);out[i]=mi_cast<T>(0);return;}
-    out[i]=w[(size_t)token*d+j];
+    size_t index=(size_t)token*d+j;
+    out[i]=scales?mi_cast<T>(((const int8_t*)w)[index]*scales[token]):((const T*)w)[index];
 }
 
 template<typename T> __global__ void nv_moe_route_kernel(const float *router,const T *x,int dim,
@@ -100,12 +102,21 @@ extern "C" cudaError_t nv_swiglu(mi_dtype dtype,const void*in,void*out,int b,int
     #undef RUN
     return cudaGetLastError();
 }
-extern "C" cudaError_t nv_embedding(mi_dtype dtype,const void*w,const int32_t*t,void*out,int b,int d,int vocab,int32_t*err,cudaStream_t s){
+static cudaError_t embedding(mi_dtype dtype,const void*w,const float*scales,const int32_t*t,
+    void*out,int b,int d,int vocab,int32_t*err,cudaStream_t s){
     if(!w||!t||!out||!err||b<1||d<1||vocab<1)return cudaErrorInvalidValue;
-    #define RUN(T) nv_embedding_kernel<<<((size_t)b*d+255)/256,256,0,s>>>((const T*)w,t,(T*)out,b,d,vocab,err)
+    #define RUN(T) nv_embedding_kernel<<<((size_t)b*d+255)/256,256,0,s>>>(w,scales,t,(T*)out,b,d,vocab,err)
     NV_TYPES(RUN)
     #undef RUN
     return cudaGetLastError();
+}
+extern "C" cudaError_t nv_embedding(mi_dtype dtype,const void*w,const int32_t*t,
+    void*out,int b,int d,int vocab,int32_t*err,cudaStream_t s){
+    return embedding(dtype,w,nullptr,t,out,b,d,vocab,err,s);
+}
+extern "C" cudaError_t nv_embedding_int8(mi_dtype dtype,const int8_t*w,const float*scales,
+    const int32_t*t,void*out,int b,int d,int vocab,int32_t*err,cudaStream_t s){
+    return embedding(dtype,w,scales,t,out,b,d,vocab,err,s);
 }
 extern "C" cudaError_t nv_moe_route(mi_dtype dtype,const float *router,const void *x,int rows,int dim,
     int experts,int32_t *ids,float *weights,cudaStream_t s) {

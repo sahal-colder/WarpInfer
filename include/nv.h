@@ -23,24 +23,30 @@ typedef struct {
     seq_len;       /* 最大 forward 上下文长度，有效位置为 [0, seq_len)。 */
 } NvConfig;
 
+/* 行优先矩阵。scales 为空时为浮点，否则为每行带一个 FP32 scale 的 INT8。 */
+typedef struct {
+    const void *data;
+    const float *scales;
+} NvMatrix;
+
 /* 权重指针均借用模型的只读 mmap 区域，不应写入或逐个 free。
  * 以下形状按 C 的行优先顺序排列，L=n_layers，D=dim，H=hidden_dim，
  * K=kv_dim，V=vocab_size；矩阵乘法使用 [输出维度, 输入维度]。
  */
 typedef struct {
-    float *embedding,    /* [V, D]：token ID → 隐藏向量。 */
-          *att_norm,     /* [L, D]：attention 之前的 RMSNorm 缩放权重。 */
-          *wq,           /* [L, D, D]：Query 投影。 */
-          *wk,           /* [L, K, D]：Key 投影。 */
-          *wv,           /* [L, K, D]：Value 投影。 */
-          *wo;           /* [L, D, D]：拼接各 attention 头后的输出投影。 */
-    float *ffn_norm,     /* [L, D]：前馈网络之前的 RMSNorm 缩放权重。 */
-          *router,       /* [L, E, D]：MoE 路由权重，稠密模型为空。 */
-          *w1,           /* [L, E, H, D]：SwiGLU 的门控分支，稠密模型 E=1。 */
-          *w2,           /* [L, E, D, H]：前馈网络的降维投影。 */
-          *w3,           /* [L, E, H, D]：与 SiLU(w1*x) 逐元素相乘的分支。 */
-          *final_norm,   /* [D]：最后一层之后的 RMSNorm 缩放权重。 */
-          *classifier;   /* [V, D]：输出 logits；共享权重时指向 embedding。 */
+    NvMatrix embedding,  /* [V, D]：token ID → 隐藏向量。 */
+             wq,         /* [L, D, D]：Query 投影。 */
+             wk,         /* [L, K, D]：Key 投影。 */
+             wv,         /* [L, K, D]：Value 投影。 */
+             wo,         /* [L, D, D]：拼接各 attention 头后的输出投影。 */
+             w1,         /* [L, E, H, D]：SwiGLU 的门控分支，稠密模型 E=1。 */
+             w2,         /* [L, E, D, H]：前馈网络的降维投影。 */
+             w3,         /* [L, E, H, D]：与 SiLU(w1*x) 逐元素相乘的分支。 */
+             classifier; /* [V, D]：输出 logits；共享权重时指向 embedding。 */
+    const float *att_norm,   /* [L, D]：attention 之前的 RMSNorm 缩放权重。 */
+                *ffn_norm,   /* [L, D]：前馈网络之前的 RMSNorm 缩放权重。 */
+                *router,     /* [L, E, D]：MoE 路由权重，稠密模型为空。 */
+                *final_norm; /* [D]：最后一层之后的 RMSNorm 缩放权重。 */
 } NvWeights;
 
 /* 一个模型实例：权重由 mmap 持有，计算缓冲区由堆分配，均由 model_free 释放。

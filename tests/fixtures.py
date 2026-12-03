@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import random
 import struct
+import subprocess
 import sys
 
 
@@ -29,8 +30,9 @@ def softmax(x):
     return [v / sum(exps) for v in exps]
 
 
-def make_model(root, name, kv_heads, tied, experts=0):
-    d, hidden, layers, heads, vocab, context = 16, 24, 2, 4, 263, 64
+def make_model(root, name, kv_heads, tied, experts=0, shape=(16, 24, 2, 4)):
+    d, hidden, layers, heads = shape
+    vocab, context = 263, 64
     hs, kv = d // heads, d // heads * kv_heads
     epsilon, theta = (1e-6, 1e6) if experts else (1e-5, 10000)
 
@@ -134,6 +136,15 @@ def main():
     make_model(root, 'gqa', 2, False)
     make_model(root, 'mha', 4, True)
     make_model(root, 'moe', 2, False, experts=4)
+    make_model(root, 'tail', 1, True, shape=(18, 23, 1, 3))
+    quantize = Path(__file__).resolve().parents[1] / 'tools' / 'quantize.py'
+    for name in ('gqa', 'moe', 'tail', 'eos'):
+        subprocess.run([sys.executable, quantize, root / f'{name}.bin', root / f'{name}.nvq'],
+                       check=True)
+    int8 = (root / 'gqa.nvq').read_bytes()
+    scale = 44 + 263 * 16
+    (root / 'bad-scale.nvq').write_bytes(int8[:scale] + struct.pack('<f', math.nan) + int8[scale + 4:])
+    (root / 'truncated.nvq').write_bytes(int8[:-1])
 
     vocab = ['<unk>', '<s>', '</s>'] + ['<0x%02X>' % i for i in range(256)] + [' ', 'a', 'b', 'ab']
     with (root / 'tokenizer.bin').open('wb') as file:

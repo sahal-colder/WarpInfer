@@ -27,6 +27,8 @@ for args in [['-n', '-1'], ['-n', '4oops'], ['-n'], ['-t', 'nan'], ['-t', 'inf']
 
 for model in ['truncated.bin', 'bad-config.bin', 'bad-moe.bin', 'does-not-exist.bin']:
     run([binary, str(root / model)], False)
+for model, error in [('truncated.nvq', 'truncated'), ('bad-scale.nvq', 'invalid INT8 row scale')]:
+    assert error in run([binary, str(root / model)], False).stderr
 
 for tokenizer in ['bad-tokenizer.bin', 'short-tokenizer.bin', 'extra-tokenizer.bin']:
     run([binary, str(root / 'gqa.bin'), '-z', str(root / tokenizer)], False)
@@ -50,5 +52,6 @@ eos_base = [binary, str(root / 'eos.bin'), '-z', str(root / 'tokenizer.bin'), '-
 assert run(eos_base).stdout.strip() == '[0] 2'
 
 assert run(eos_base + ['--ignore-eos']).stdout.strip() == '[0] ' + ' '.join(['2'] * 8)
+assert run([binary, str(root / 'eos.nvq')] + eos_base[2:]).stdout.strip() == '[0] 2'
 print('PASS EOS termination and ignore-eos')
 print('PASS CLI validation, malformed checkpoints/tokenizers, deterministic output, UTF-8')

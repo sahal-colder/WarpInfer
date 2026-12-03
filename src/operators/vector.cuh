@@ -7,6 +7,7 @@
 
 template<typename T> __device__ float mi_read(T x);
 template<> __device__ inline float mi_read(float x) { return x; }
+template<> __device__ inline float mi_read(int8_t x) { return x; }
 template<> __device__ inline float mi_read(__half x) { return __half2float(x); }
 template<> __device__ inline float mi_read(__nv_bfloat16 x) { return __bfloat162float(x); }
 template<typename T> __device__ T mi_cast(float x);
@@ -23,6 +24,10 @@ template<typename T> __device__ inline float4 mi_load4(const T *p) {
 }
 template<> __device__ inline float4 mi_load4(const float *p) {
     return *reinterpret_cast<const float4 *>(p);
+}
+template<> __device__ inline float4 mi_load4(const int8_t *p) {
+    const char4 v = *reinterpret_cast<const char4 *>(p);
+    return make_float4(v.x, v.y, v.z, v.w);
 }
 template<typename T> __device__ inline float4 mi_load_guarded(const T *p, int left) {
     if (left >= 4 && (reinterpret_cast<uintptr_t>(p) % (4 * sizeof(T))) == 0)

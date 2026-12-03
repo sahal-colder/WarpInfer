@@ -29,11 +29,12 @@ static void drain(NvEngine *e) {
     assert(!"scheduler did not make progress");
 }
 
-static void oracle(const char *root, const char *name) {
+static void oracle(const char *root, const char *name, int int8) {
     char path[4096];
-    snprintf(path, sizeof(path), "%s/%s.bin", root, name);
+    snprintf(path, sizeof(path), "%s/%s.%s", root, name, int8 ? "nvq" : "bin");
     NvModel m;
     nv_model_load(&m, path);
+    assert((m.weights.embedding.scales != NULL) == int8);
     NvCache cache;
     nv_cache_init(&cache, &m.config, (NvOptions){32, 3, 1, 1, 1});
     snprintf(path, sizeof(path), "%s/%s.oracle", root, name);
@@ -54,10 +55,10 @@ static void oracle(const char *root, const char *name) {
             float error = fabsf(logits[i] - expected);
             if (error > worst) worst = error;
 
-            assert(isfinite(logits[i]) && error < 2e-5f);
+            assert(isfinite(logits[i]) && error < (int8 ? 0.02f : 2e-5f));
         }
     }
-    printf("PASS %s oracle, max logit error %.9g\n", name, (double)worst);
+    printf("PASS %s %s oracle, max logit error %.9g\n", name, int8 ? "INT8 vs FP32" : "FP32", (double)worst);
     fclose(file); free(tokens); nv_cache_free(&cache); nv_model_free(&m);
 }
 
@@ -239,7 +240,9 @@ static void hash_cache(NvModel *m) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    oracle(argv[1], "gqa"); oracle(argv[1], "mha"); oracle(argv[1], "moe"); tokenizer(argv[1]); sampler();
+    oracle(argv[1], "gqa", 0); oracle(argv[1], "mha", 0); oracle(argv[1], "moe", 0);
+    oracle(argv[1], "gqa", 1); oracle(argv[1], "moe", 1); oracle(argv[1], "tail", 1);
+    tokenizer(argv[1]); sampler();
     char path[4096];
     snprintf(path, sizeof(path), "%s/gqa.bin", argv[1]);
     NvModel m;
